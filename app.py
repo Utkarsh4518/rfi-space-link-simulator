@@ -16,14 +16,16 @@ from rfi.scenario import (
     run_multi_entry_rfi_scenario,
     COMMON_SYSTEM,
     INTERFERENCE_SCENARIOS,
+    place_interferers,
     _compute_antenna_params,
     DEFAULT_BW_HZ,
 )
-from rfi.equations_itu import (
-    free_space_path_loss_db,
-    compute_off_axis_gain_s1528_db,
-    compute_epfd_dbw_m2_mhz,
-)
+from rfi.equations_itu import compute_off_axis_gain_db
+
+INTERFERER_RANGES = {
+    "fixed": "Fixed at GEO",
+    "with_target": "Same distance as target",
+}
 
 # ---------------------------------------------------------------------------
 # Page configuration & Styling
@@ -252,6 +254,14 @@ with st.sidebar:
         help="Pre-defined interferer power level.",
     )
 
+    interferer_range = st.radio(
+        "Interferer Position",
+        options=list(INTERFERER_RANGES),
+        format_func=INTERFERER_RANGES.get,
+        help="Fixed at GEO: the interferer stays at 36,000 km whatever the link distance, so the SNR loss does "
+             "not depend on the link distance. Same distance as target: it moves with the target.",
+    )
+
     st.markdown("---")
     enable_edu = st.checkbox("🎓 Enable Educational Explanations", value=True, help="Show a plain-language physics explanation beneath each graph.")
 
@@ -283,7 +293,7 @@ with st.sidebar:
 
     st.markdown("---")
     st.caption("📋 Selected Scenario Parameters")
-    sel = INTERFERENCE_SCENARIOS[scenario_name][0]
+    sel = place_interferers(INTERFERENCE_SCENARIOS[scenario_name], d_km, interferer_range)[0]
     st.markdown(
         f'''
         <div class="sidebar-info">
@@ -321,7 +331,7 @@ band_params = {
     **COMMON_SYSTEM,
 }
 
-interferer_list = INTERFERENCE_SCENARIOS[scenario_name]
+interferer_list = place_interferers(INTERFERENCE_SCENARIOS[scenario_name], d_km, interferer_range)
 
 # ---------------------------------------------------------------------------
 # Run core simulation
@@ -330,26 +340,6 @@ result = run_multi_entry_rfi_scenario(
     band_params=band_params,
     interferer_list=interferer_list,
     time_sim_samples=5_000,
-)
-
-# ---------------------------------------------------------------------------
-# Compute EPFD
-# ---------------------------------------------------------------------------
-i_params = interferer_list[0]
-G_rx_db, theta_3db = _compute_antenna_params(
-    f_ghz, COMMON_SYSTEM["D_m"], COMMON_SYSTEM.get("eta", 0.65)
-)
-pointing_margin_deg = 0.3 * theta_3db
-theta_eff = i_params["theta_off_axis_deg"] + pointing_margin_deg
-g_rx_off = compute_off_axis_gain_s1528_db(G_rx_db, theta_eff, theta_3db)
-l_fs_int = free_space_path_loss_db(f_ghz, i_params["d_km"])
-bandwidth_mhz = COMMON_SYSTEM.get("BW_Hz", DEFAULT_BW_HZ) / 1e6
-
-epfd = compute_epfd_dbw_m2_mhz(
-    eirp_int_dbw=i_params["EIRP_int_dbw"],
-    g_rx_off_axis_db=g_rx_off,
-    l_fs_int_db=l_fs_int,
-    bandwidth_mhz=bandwidth_mhz,
 )
 
 # ---------------------------------------------------------------------------
@@ -380,13 +370,13 @@ itself hasn't changed.
 
 **What this tool does:** it models one "victim" downlink (a fixed ground-station dish receiving
 from a satellite) and one interfering transmitter, using ITU-R propagation and antenna models
-(**P.525** free-space path loss, **S.1528** off-axis antenna gain). You choose the victim's
-frequency, link distance, and how strong the interferer is — the app computes how much SNR the
-victim link loses as a result.
+(**P.525** free-space path loss, **S.465** antenna side lobes). You choose the victim's
+frequency, link distance, and how strong and how far away the interferer is — the app computes how
+much SNR the victim link loses as a result. Rain, atmosphere and terrain are not modelled.
 
 **How to use it:**
 1. In the sidebar, set the **frequency** and **link distance** (or pick a mission preset — GEO, Moon, Mars).
-2. Pick an **interference scenario** (Weak / Moderate / Strong).
+2. Pick an **interference scenario** (Weak / Moderate / Strong) and where the interferer sits.
 3. Explore the same result from five angles in the tabs below — a frequency sweep, a
    distance × frequency heatmap, the antenna's directional pattern, a Monte Carlo statistical
    spread, and the link geometry.
@@ -394,7 +384,7 @@ victim link loses as a result.
 The victim system itself (dish size, transmit power, receiver noise temperature) is fixed — see
 **Fixed Victim-Link Parameters** in the sidebar — so that every scenario is directly comparable.
 Full derivations, assumptions, and research findings are in the
-[project README](https://github.com/Utkarsh4518/Analysis-and-Modeling-of-the-Interferences-Affecting-Space-Communication-Links#readme).
+[project README](https://github.com/Utkarsh4518/rfi-space-link-simulator#readme).
         """
     )
 
@@ -406,7 +396,7 @@ kpi_data = [
     ("Degraded SNR", f"{result['SNR with I_Agg (dB)']:.2f} dB", ""),
     ("SNR Loss", f"{result['SNR Loss (dB)']:.2f} dB", "loss-card"),
     ("C / I", f"{result['C/I_Aggregate (dB)']:.2f} dB", ""),
-    ("EPFD", f"{epfd:.2f} dBW/m²/MHz", "epfd-card"),
+    ("EPFD", f"{result['EPFD (dBW/m2/MHz)']:.2f} dBW/m²/MHz", "epfd-card"),
 ]
 
 kpi_html = '<div class="kpi-grid">\n'
@@ -427,7 +417,7 @@ with st.expander("❓ What do these metrics mean?"):
 | **Degraded SNR** | SNR once the interferer's power is added on top of the thermal noise. |
 | **SNR Loss** | `Baseline SNR − Degraded SNR` — how much margin the link gives up to interference. Values under ~1 dB are usually negligible; several dB can threaten the link budget. |
 | **C / I** | Carrier-to-Interference ratio — the wanted signal's power relative to the interferer's power alone (ignores thermal noise). |
-| **EPFD** | Equivalent Power Flux Density (dBW/m²/MHz) — the interference power density arriving at the receiver, normalized to a 1 MHz bandwidth. Used by ITU-R to set regulatory interference limits. |
+| **EPFD** | Equivalent Power Flux Density (dBW/m²/MHz) — the interferer's power flux density at the dish, weighted by the dish's gain toward it relative to its peak gain, per 1 MHz. The regulatory limits use specified reference antennas and bandwidths, so this value is not directly comparable with them. |
         """
     )
 
@@ -435,8 +425,8 @@ with st.expander("❓ What do these metrics mean?"):
 # Caching Functions
 # ---------------------------------------------------------------------------
 @st.cache_data
-def run_frequency_sweep_cached(d, scenario):
-    interferers = INTERFERENCE_SCENARIOS[scenario]
+def run_frequency_sweep_cached(d, scenario, interferer_range):
+    interferers = place_interferers(INTERFERENCE_SCENARIOS[scenario], d, interferer_range)
     freq_sweep = np.linspace(2.0, 40.0, 80)
     sweep_params = {"d_km": d, **COMMON_SYSTEM}
     
@@ -454,8 +444,7 @@ def run_frequency_sweep_cached(d, scenario):
     }
 
 @st.cache_data
-def run_heatmap_cached(d, scenario):
-    interferers = INTERFERENCE_SCENARIOS[scenario]
+def run_heatmap_cached(d, scenario, interferer_range):
     freq_grid = np.linspace(2.0, 40.0, 40)
     d_lo = max(1_000.0, d * 0.5)
     d_hi = d * 1.5
@@ -464,6 +453,7 @@ def run_heatmap_cached(d, scenario):
     heatmap_params = {**COMMON_SYSTEM}
     Z = np.zeros((len(dist_grid), len(freq_grid)))
     for i, dist_val in enumerate(dist_grid):
+        interferers = place_interferers(INTERFERENCE_SCENARIOS[scenario], dist_val, interferer_range)
         for j, f_val in enumerate(freq_grid):
             params = {**heatmap_params, "f_ghz": f_val, "d_km": dist_val}
             res = run_multi_entry_rfi_scenario(params, interferers, time_sim_samples=0)
@@ -487,7 +477,7 @@ tab1, tab2, tab3, tab4, tab5 = st.tabs([
 # ---------------------------------------------------------------------------
 with tab1:
     st.caption("How much SNR the victim link loses to interference at every frequency between 2–40 GHz, at the currently selected distance and scenario. The red dot marks your current frequency slider position.")
-    freq_sweep, sweep_data = run_frequency_sweep_cached(d_km, scenario_name)
+    freq_sweep, sweep_data = run_frequency_sweep_cached(d_km, scenario_name, interferer_range)
 
     fig = go.Figure()
     fig.add_trace(
@@ -536,7 +526,7 @@ with tab1:
 # ---------------------------------------------------------------------------
 with tab2:
     st.caption("SNR loss across a grid of frequency and distance, so you can see at a glance where the victim link is most vulnerable. Darker regions (per the colorbar) mean more SNR loss.")
-    freq_grid, dist_grid, Z = run_heatmap_cached(d_km, scenario_name)
+    freq_grid, dist_grid, Z = run_heatmap_cached(d_km, scenario_name, interferer_range)
 
     fig_hm = go.Figure(
         data=go.Heatmap(
@@ -570,13 +560,16 @@ with tab2:
     st.plotly_chart(fig_hm, width="stretch")
 
     if enable_edu:
-        st.info("💡 **Physics Insight:** The heatmap illustrates the dual protection mechanisms of space communications. Moving horizontally (higher frequency) narrows the antenna beam to reject interference spatially. Moving vertically (greater distance) exponentially weakens the interference power via Free-Space Path Loss (FSPL).")
+        if interferer_range == "fixed":
+            st.info("💡 **Physics Insight:** Moving horizontally (higher frequency) narrows the antenna beam, so less interference gets in. Moving vertically changes nothing: SNR loss depends only on interference and noise, and with the interferer fixed at GEO neither depends on the link distance. A longer link does lower the baseline SNR. Choose *Same distance as target* in the sidebar to move the interferer too.")
+        else:
+            st.info("💡 **Physics Insight:** Moving horizontally (higher frequency) narrows the antenna beam, so less interference gets in. Moving vertically takes the interferer farther away together with the target, so its power falls with the square of the distance.")
 
 # ---------------------------------------------------------------------------
 # Tab 3 — Antenna Directivity Explorer
 # ---------------------------------------------------------------------------
 with tab3:
-    st.caption("The receiver antenna's gain as a function of off-axis angle (ITU-R S.1528). A narrower beam (higher frequency / larger dish) rejects off-axis interference more strongly — independent of the sidebar scenario.")
+    st.caption("The receiving dish's gain as a function of off-axis angle: main lobe, then the ITU-R S.465 side-lobe envelope (defined for 2–31 GHz; extrapolated above). A narrower beam (higher frequency / larger dish) rejects off-axis interference more strongly — independent of the sidebar scenario.")
     col_left, col_right = st.columns([1, 2.5])
 
     with col_left:
@@ -599,8 +592,13 @@ with tab3:
         )
 
         G_max, theta_3db = _compute_antenna_params(ant_f_ghz, ant_D_m, eta=0.65)
-        theta_edge = 2.5 * theta_3db
-        suppression = G_max - (G_max - 30.0)
+        theta_max = max(10.0, 5.0 * theta_3db)
+        angles = np.linspace(0.0, theta_max, 2000)
+        gains = compute_off_axis_gain_db(G_max, angles, theta_3db)
+        # where the S.465 side-lobe envelope takes over from the main lobe
+        beyond_main_lobe = gains > G_max - 12.0 * (angles / theta_3db) ** 2 + 1e-9
+        theta_edge = angles[np.argmax(beyond_main_lobe)]
+        suppression = G_max - compute_off_axis_gain_db(G_max, 90.0, theta_3db)
 
         st.markdown("<h3 style='margin-top: 32px; margin-bottom: 16px;'>📊 Key Metrics</h3>", unsafe_allow_html=True)
         st.markdown(
@@ -614,7 +612,7 @@ with tab3:
                 <div class="kpi-value" style="font-size: 20px; color: #ff6b6b;">{theta_3db:.2f}°</div>
             </div>
             <div class="kpi-card" style="padding: 12px 16px; border-color: rgba(0, 204, 150, 0.3);">
-                <div class="kpi-label" style="font-size: 11px;">Off-axis Suppression</div>
+                <div class="kpi-label" style="font-size: 11px;">Suppression beyond 48°</div>
                 <div class="kpi-value" style="font-size: 20px; color: #2ecc71;">{suppression:.1f} dB</div>
             </div>
             ''',
@@ -622,13 +620,6 @@ with tab3:
         )
 
     with col_right:
-        theta_max = max(10.0, 5.0 * theta_3db)
-        angles = np.linspace(0.0, theta_max, 500)
-        gains = np.array([
-            compute_off_axis_gain_s1528_db(G_max, th, theta_3db)
-            for th in angles
-        ])
-
         fig_ant = go.Figure()
         
         fig_ant.add_trace(
@@ -659,14 +650,9 @@ with tab3:
             annotation_text=f"−3 dB ({g_3db:.1f} dBi)", annotation_position="top right",
             annotation_font=dict(color="#f3f4f6")
         )
-        fig_ant.add_hline(
-            y=G_max - 30.0, line_dash="dot", line_color="#00CC96",
-            annotation_text=f"Side-lobe floor ({G_max - 30.0:.1f} dBi)", annotation_position="bottom right",
-            annotation_font=dict(color="#f3f4f6")
-        )
         fig_ant.add_vline(
             x=theta_edge, line_dash="dash", line_color="#AB63FA",
-            annotation_text=f"Edge ({theta_edge:.2f}°)", annotation_position="top right",
+            annotation_text=f"Side lobes from {theta_edge:.2f}°", annotation_position="top right",
             annotation_font=dict(color="#f3f4f6")
         )
 
@@ -685,13 +671,13 @@ with tab3:
         st.plotly_chart(fig_ant, width="stretch")
         
         if enable_edu:
-            st.info("💡 **Physics Insight:** This pattern visualizes the ITU-R S.1528 model. Increasing frequency or antenna diameter physically shrinks the Half-Power Beamwidth (HPBW). A narrower beam forces off-axis interference to fall outside the main lobe and into the highly suppressed side-lobe floor, protecting the link.")
+            st.info("💡 **Physics Insight:** Increasing frequency or antenna diameter shrinks the Half-Power Beamwidth (HPBW). With a narrower beam, off-axis interference falls farther down the main lobe and then into the side lobes, which protects the link. S.465 is an envelope: real side lobes mostly lie below it.")
 
 # ---------------------------------------------------------------------------
 # Tab 4 — Monte Carlo Analysis
 # ---------------------------------------------------------------------------
 with tab4:
-    st.caption("Interference isn't constant — it fluctuates with weather, pointing errors, and transmitter behavior. This runs 5,000 log-normal samples around the aggregate interference level to show the real spread of SNR loss, not just its average.")
+    st.caption("Interference isn't constant. This draws 5,000 samples with a log-normal interference level and a random pointing error (up to 30 % of the beamwidth, in either direction) to show the spread of SNR loss, not just its average. The loss here includes what the pointing error costs the wanted signal. The same settings always give the same samples.")
     col_left, col_right = st.columns([1, 2.5])
 
     with col_left:
@@ -770,7 +756,7 @@ with tab4:
         st.plotly_chart(fig_mc, width="stretch")
         
         if enable_edu:
-            st.info("💡 **Physics Insight:** Real-world interference fluctuates over time due to weather, pointing errors, and moving transmitters. By running thousands of Monte Carlo simulations (log-normal sampling), we uncover the true statistical distribution of the SNR loss, revealing the worst-case risks (95th percentile) that simple averages hide.")
+            st.info("💡 **Physics Insight:** A single average hides the bad moments. The 95th percentile shows the loss that is exceeded only 5 % of the time. The spread itself is an assumption (σ = 6 dB), not a measurement.")
 
 # ---------------------------------------------------------------------------
 # Tab 5 — Geometry Visualization
@@ -881,7 +867,7 @@ with tab5:
         st.plotly_chart(fig_geom, width="stretch")
         
         if enable_edu:
-            st.info("💡 **Physics Insight:** This spatial projection visualizes the geometric relationship between the Ground Station, the Target Satellite, and the Interferer. Even a small off-axis angle (θ) can mean thousands of kilometers of physical separation at orbital altitudes, which is why highly directional antennas are effective at rejecting noise.")
+            st.info(f"💡 **Physics Insight:** This projection shows the ground station, the target satellite and the interferer. At {d_int:,.0f} km, an off-axis angle of {theta_deg:.1f}° puts the interferer {x_int:,.0f} km to the side of the line to the target. Whether the dish can reject it depends on that angle compared with the beamwidth, not on the distance in kilometres.")
 
 # ---------------------------------------------------------------------------
 # Educational Reference Expander
@@ -895,12 +881,12 @@ with st.expander("📖 Physical Principles & ITU-R Modeling Reference"):
         $$L_{FS} = 32.45 + 20 \\log_{10}(f_{MHz}) + 20 \\log_{10}(d_{km})$$
         As frequency ($f$) increases, the path loss increases quadratically. However, for a directional antenna of fixed physical aperture area, the gain also increases quadratically, which balances the path loss.
 
-        ### 2. Antenna Gain Pattern — ITU-R S.1528
-        The off-axis gain pattern of the receiver antenna determines its ability to reject interference from other directions. For a peak gain $G_{max}$ and half-power beamwidth $\\theta_{3dB}$, the gain at off-axis angle $\\theta$ is:
-        - **Main Lobe** ($\\theta < 2.5 \\theta_{3dB}$):
-          $$G(\\theta) = G_{max} - 12 \\left(\\frac{\\theta}{\\theta_{3dB}}\\right)^2$$
-        - **Side Lobe Floor** ($\\theta \\ge 2.5 \\theta_{3dB}$):
-          $$G(\\theta) = G_{max} - 30$$
+        ### 2. Antenna Gain Pattern — main lobe and ITU-R S.465 side lobes
+        The off-axis gain pattern of the receiving dish determines its ability to reject interference from other directions. For a peak gain $G_{max}$ and half-power beamwidth $\\theta_{3dB}$, the gain at off-axis angle $\\theta$ is the larger of:
+        - **Main lobe:** $$G(\\theta) = G_{max} - 12 \\left(\\frac{\\theta}{\\theta_{3dB}}\\right)^2$$
+        - **Side-lobe envelope (S.465):** $$G(\\theta) = 32 - 25 \\log_{10}\\theta \\text{ dBi for } \\varphi_{min} \\le \\theta < 48^\\circ, \\quad -10 \\text{ dBi beyond}$$
+        
+        Closer in than $\\varphi_{min}$, the envelope's value at $\\varphi_{min}$ is used, so the curve has no jump.
         
         Where the Half-Power Beamwidth (HPBW) is approximated as:
         $$\\theta_{3dB} \\approx 70 \\frac{\\lambda}{D_m}$$
@@ -909,7 +895,6 @@ with st.expander("📖 Physical Principles & ITU-R Modeling Reference"):
         Because the antenna beamwidth is inversely proportional to frequency ($\\theta_{3dB} \\propto 1/f$), higher-frequency antennas have narrower beams. This narrow beamwidth results in:
         1. A smaller main lobe.
         2. Faster roll-off of the main-lobe gain.
-        3. A smaller pointing margin angle.
         
         Consequently, the receiver provides **greater spatial discrimination** against off-axis interferers, resulting in **significantly lower SNR loss** at higher frequencies (such as Ka-band) compared to lower frequencies (such as S-band).
         """
@@ -925,7 +910,7 @@ st.markdown(
         Analysis and Modeling of RFI for Space Communication Links · Research Project, Hamburg University of Technology (TUHH), WinSem 2025-26<br>
         <strong>Utkarsh Maurya</strong> ·
         <a href="mailto:utkarsh.maurya@tuhh.de" style="color:#a5b4fc;">utkarsh.maurya@tuhh.de</a> ·
-        <a href="https://github.com/Utkarsh4518/Analysis-and-Modeling-of-the-Interferences-Affecting-Space-Communication-Links" style="color:#a5b4fc;" target="_blank">GitHub Repository</a>
+        <a href="https://github.com/Utkarsh4518/rfi-space-link-simulator" style="color:#a5b4fc;" target="_blank">GitHub Repository</a>
     </div>
     """,
     unsafe_allow_html=True

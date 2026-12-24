@@ -8,7 +8,8 @@ from rfi.equations_itu import (
     compute_aggregate_interference_dbw,
     compute_carrier_to_interference_db,
     compute_snr_with_interference_db,
-    compute_off_axis_gain_s1528_db,
+    compute_off_axis_gain_db,
+    compute_epfd_dbw_m2_mhz,
     generate_log_normal_interference_samples_dbw,
     compute_time_fraction_exceeded,
 )
@@ -18,6 +19,10 @@ from rfi.equations_itu import (
 DEFAULT_BW_HZ = 1e6
 DEFAULT_L_OTHER_DB = 0.0
 DKM_GEO = 36000.0
+
+# Pointing error is random in either direction, up to this fraction of the half-power beamwidth
+MAX_POINTING_ERROR_HPBW = 0.3
+DEFAULT_SEED = 0
 
 # --------------------------------Common System--------------------------------
 
@@ -63,21 +68,41 @@ def _validate_interferer(i_params: Dict[str, Any]) -> None:
 
 # --------------------------------Core Scenario--------------------------------
 
+def place_interferers(interferer_list, d_km, interferer_range="fixed"):
+    """Interferers for a link of length d_km.
+
+    "fixed":       each interferer stays at its own distance (GEO in the built-in scenarios).
+    "with_target": each interferer sits at the same distance as the target.
+
+    With "fixed", the SNR loss does not depend on the link distance: it is 10 log10(1 + I/N),
+    and neither I nor N changes.
+    """
+    if interferer_range == "fixed":
+        return [dict(i) for i in interferer_list]
+    if interferer_range == "with_target":
+        return [{**i, "d_km": d_km} for i in interferer_list]
+    raise ValueError('interferer_range must be "fixed" or "with_target"')
+
+
 def run_multi_entry_rfi_scenario(
     band_params: Dict[str, Any],
     interferer_list: List[Dict[str, Any]],
     time_sim_samples: int = 1000,
+    seed: int = DEFAULT_SEED,
 ) -> Dict[str, Any]:
     """
-    Core RFI scenario:
-    - Computes baseline SNR,
-    - Aggregate interference power,
-    - C/I,
-    - SNR with interference,
-    - SNR loss and probabilities of exceeding given loss thresholds.
+    Core RFI scenario.
 
-    Now includes a *deterministic pointing margin* on the receive side:
-    theta_used = theta_off_axis_deg + pointing_margin_deg.
+    The single-value results assume perfect pointing: the dish looks straight at the target, and
+    each interferer arrives at its nominal off-axis angle.
+
+    The Monte Carlo samples add two random effects:
+    - each interferer's level varies log-normally with its own sigma and duty cycle;
+    - the dish has a pointing error, uniform within +/- MAX_POINTING_ERROR_HPBW of the beamwidth,
+      toward or away from the interferers. It changes the gain toward the interferers and also
+      costs the wanted signal, so the sampled SNR loss includes the pointing loss.
+
+    The same seed gives the same samples.
     """
 
     _validate_band_params(band_params)
@@ -86,124 +111,87 @@ def run_multi_entry_rfi_scenario(
 
     f_ghz = band_params["f_ghz"]
     d_km = band_params["d_km"]
-    D_m = band_params["D_m"]
-    eta = band_params.get("eta", 0.65)
-
-    T_sys_k = band_params["T_sys_k"]
     BW_hz = band_params.get("BW_Hz", DEFAULT_BW_HZ)
 
-    # Antenna
-    G_rx_db, theta_3db = _compute_antenna_params(f_ghz, D_m, eta)
-    
-    # NEW: band-dependent pointing margin as fraction of HPBW
-    hpbw_fraction = 0.3  # 30% of HPBW
-    pointing_margin_deg = hpbw_fraction * theta_3db  # Available globally now
-    theta_nom_default = 0.5  # fallback nominal angle
-    
-    # Noise
-    N_dbw = compute_thermal_noise_dbw(T_sys_k, BW_hz)
+    G_rx_db, theta_3db = _compute_antenna_params(f_ghz, band_params["D_m"], band_params.get("eta", 0.65))
+    N_dbw = compute_thermal_noise_dbw(band_params["T_sys_k"], BW_hz)
+    L_atm_db = 0.0  # free space only
 
-    # Path loss
-    L_fs_db = free_space_path_loss_db(f_ghz, d_km)
-
-    # Atmospheric loss
-    L_atm_db = 0.0
-
-    # Carrier (received carrier power)
+    # Received carrier power
     C_dbw = (
         band_params["EIRP_dbw"]
         + G_rx_db
-        - L_fs_db
+        - free_space_path_loss_db(f_ghz, d_km)
         - L_atm_db
         - DEFAULT_L_OTHER_DB
     )
-
     baseline_snr_db = C_dbw - N_dbw
 
-    # ---------------- Interference ----------------
+    # ---------------- Interference, perfect pointing ----------------
 
-    I_single_powers_dbw = []
-
-    for i_params in interferer_list:
-
-        L_fs_int_db = free_space_path_loss_db(f_ghz, i_params["d_km"])
-
-        # Use interferer nominal angle or default
-        theta_nom = i_params.get("theta_off_axis_deg", theta_nom_default)
-        
-        # Effective angle = nominal + pointing margin (computed globally) #HPBW implementation
-        theta_used = theta_nom + pointing_margin_deg
-
-        g_rx_off_axis_db = compute_off_axis_gain_s1528_db(
-            g_max=G_rx_db,
-            theta_deg=theta_used,
-            theta_3db=theta_3db,
-        )
-
-        I_single_dbw = compute_interference_power_dbw(
+    def interference_dbw(i_params, theta_deg):
+        return compute_interference_power_dbw(
             eirp_int_dbw=i_params["EIRP_int_dbw"],
-            l_fs_int_db=L_fs_int_db,
+            l_fs_int_db=free_space_path_loss_db(f_ghz, i_params["d_km"]),
             l_atm_db=L_atm_db,
-            g_rx_off_axis_db=g_rx_off_axis_db,
+            g_rx_off_axis_db=compute_off_axis_gain_db(G_rx_db, theta_deg, theta_3db),
             l_misc_db=DEFAULT_L_OTHER_DB,
         )
 
-        I_single_powers_dbw.append(I_single_dbw)
-
-    I_aggregate_dbw = compute_aggregate_interference_dbw(I_single_powers_dbw)
-
-    C_I_db = compute_carrier_to_interference_db(C_dbw, I_aggregate_dbw)
-
-    SNR_with_I_db = compute_snr_with_interference_db(
-        C_dbw, N_dbw, I_aggregate_dbw
+    I_aggregate_dbw = compute_aggregate_interference_dbw(
+        [interference_dbw(i, i["theta_off_axis_deg"]) for i in interferer_list]
     )
+    epfd_db = compute_aggregate_interference_dbw([
+        compute_epfd_dbw_m2_mhz(
+            i["EIRP_int_dbw"],
+            i["d_km"],
+            compute_off_axis_gain_db(G_rx_db, i["theta_off_axis_deg"], theta_3db),
+            G_rx_db,
+            BW_hz / 1e6,
+        )
+        for i in interferer_list
+    ])
 
+    SNR_with_I_db = compute_snr_with_interference_db(C_dbw, N_dbw, I_aggregate_dbw)
     SNR_loss_db = baseline_snr_db - SNR_with_I_db
 
-    if abs(baseline_snr_db) < 1e-6:
-        SNR_loss_pct = 0.0
-    else:
-        SNR_loss_pct = (SNR_loss_db / baseline_snr_db) * 100.0
+    # ---------------- Monte Carlo ----------------
 
-    # ---------------- Statistical ----------------
+    n = max(int(time_sim_samples), 0)
+    rng = np.random.default_rng(seed)
+    max_error_deg = MAX_POINTING_ERROR_HPBW * theta_3db
+    error_deg = rng.uniform(-max_error_deg, max_error_deg, n)
+    pointing_loss_db = 12.0 * (error_deg / theta_3db) ** 2
 
-    if interferer_list:
-        sigma_db = np.mean([i.get("sigma_db", 6.0) for i in interferer_list])
-        duty_cycle = np.mean([i.get("duty_cycle", 1.0) for i in interferer_list])
-    else:
-        sigma_db = 6.0
-        duty_cycle = 1.0
+    i_lin = np.zeros(n)
+    for i in interferer_list:
+        samples_dbw = generate_log_normal_interference_samples_dbw(
+            mean_dbw=interference_dbw(i, i["theta_off_axis_deg"] + error_deg),
+            std_dev_db=i.get("sigma_db", 6.0),
+            num_samples=n,
+            duty_cycle=i.get("duty_cycle", 1.0),
+            rng=rng,
+        )
+        i_lin += 10.0 ** (samples_dbw / 10.0)
 
-    i_samples_dbw = generate_log_normal_interference_samples_dbw(
-        mean_dbw=I_aggregate_dbw,
-        std_dev_db=sigma_db,
-        num_samples=time_sim_samples,
-        duty_cycle=duty_cycle,
-    )
-
-    snr_with_i_samples_db = compute_snr_with_interference_db(
-        C_dbw, N_dbw, i_samples_dbw
-    )
-
-    snr_loss_samples_db = baseline_snr_db - snr_with_i_samples_db
+    noise_lin = 10.0 ** (N_dbw / 10.0)
+    snr_loss_samples_db = pointing_loss_db + 10.0 * np.log10(1.0 + i_lin / noise_lin)
 
     return {
         "Baseline SNR (dB)": baseline_snr_db,
         "I_Aggregate (dBW)": I_aggregate_dbw,
-        "C/I_Aggregate (dB)": C_I_db,
+        "C/I_Aggregate (dB)": compute_carrier_to_interference_db(C_dbw, I_aggregate_dbw),
         "SNR with I_Agg (dB)": SNR_with_I_db,
         "SNR Loss (dB)": SNR_loss_db,
-        "SNR Loss (%)": SNR_loss_pct,
-        "P(SNR Loss > 1 dB) (%)": compute_time_fraction_exceeded(
-            snr_loss_samples_db, 1.0
-        ),
-        "P(SNR Loss > 3 dB) (%)": compute_time_fraction_exceeded(
-            snr_loss_samples_db, 3.0
-        ),
+        # share of the (linear) signal-to-noise ratio lost to interference
+        "SNR Loss (%)": (1.0 - 10.0 ** (-SNR_loss_db / 10.0)) * 100.0,
+        "EPFD (dBW/m2/MHz)": epfd_db,
+        "P(SNR Loss > 1 dB) (%)": compute_time_fraction_exceeded(snr_loss_samples_db, 1.0),
+        "P(SNR Loss > 3 dB) (%)": compute_time_fraction_exceeded(snr_loss_samples_db, 3.0),
         "SNR Loss Samples": snr_loss_samples_db,
-        "Pointing Margin (deg)": pointing_margin_deg,
         "HPBW 3dB (deg)": theta_3db,
-        "Effective Theta (deg)": theta_used if 'theta_used' in locals() else np.nan,
+        "Max Pointing Error (deg)": max_error_deg,
+        "Max Pointing Loss (dB)": 12.0 * MAX_POINTING_ERROR_HPBW ** 2,
     }
 
 # --------------------------------Frequency Sweep--------------------------------
@@ -220,7 +208,7 @@ def run_frequency_sweep_rfi_scenario(
         params = base_params.copy()
         params["f_ghz"] = f
 
-        res = run_multi_entry_rfi_scenario(params, interferer_list)
+        res = run_multi_entry_rfi_scenario(params, interferer_list, time_sim_samples=0)
         results.append(res)
 
     return {
@@ -235,18 +223,21 @@ def run_distance_frequency_heatmap(
     interferer_list: List[Dict[str, Any]],
     freq_grid: np.ndarray,
     distance_grid: np.ndarray,
+    interferer_range: str = "fixed",
 ):
+    """SNR loss in per cent (of the linear SNR), one row per distance. See place_interferers."""
 
     Z = np.zeros((len(distance_grid), len(freq_grid)))
 
     for i, d in enumerate(distance_grid):
+        interferers = place_interferers(interferer_list, d, interferer_range)
         for j, f in enumerate(freq_grid):
 
             params = base_params.copy()
             params["f_ghz"] = f
             params["d_km"] = d
 
-            res = run_multi_entry_rfi_scenario(params, interferer_list)
+            res = run_multi_entry_rfi_scenario(params, interferers, time_sim_samples=0)
 
             Z[i, j] = res["SNR Loss (%)"]
 

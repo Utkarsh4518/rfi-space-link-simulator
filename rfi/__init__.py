@@ -4,7 +4,7 @@ __all__ = [
     # equations_itu
     "compute_thermal_noise_dbw",
     "free_space_path_loss_db",
-    "compute_off_axis_gain_s1528_db",
+    "compute_off_axis_gain_db",
     "compute_interference_power_dbw",
     "compute_aggregate_interference_dbw",
     "compute_carrier_to_interference_db",
@@ -16,6 +16,8 @@ __all__ = [
     # scenario
     "run_multi_entry_rfi_scenario",
     "run_frequency_sweep_rfi_scenario",
+    "run_distance_frequency_heatmap",
+    "place_interferers",
     "VICTIM_BANDS",
     "INTERFERENCE_SCENARIOS",
     "FREQUENCY_SWEEP_POINTS",
@@ -25,7 +27,7 @@ __all__ = [
 from rfi.equations_itu import (
     compute_thermal_noise_dbw,
     free_space_path_loss_db,
-    compute_off_axis_gain_s1528_db,
+    compute_off_axis_gain_db,
     compute_interference_power_dbw,
     compute_aggregate_interference_dbw,
     compute_carrier_to_interference_db,
@@ -39,6 +41,8 @@ from rfi.equations_itu import (
 from rfi.scenario import (
     run_multi_entry_rfi_scenario,
     run_frequency_sweep_rfi_scenario,
+    run_distance_frequency_heatmap,
+    place_interferers,
     VICTIM_BANDS,
     INTERFERENCE_SCENARIOS,
     FREQUENCY_SWEEP_POINTS,

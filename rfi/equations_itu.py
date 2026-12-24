@@ -31,22 +31,31 @@ def free_space_path_loss_db(f_ghz, d_km):
 
 # 2) antenna pattern ---------------------------------------------------
 
-def compute_off_axis_gain_s1528_db(g_max, theta_deg, theta_3db):
-    """Off-axis antenna gain (ITU-R S.1528 simplified). Returns dBi."""
+def compute_off_axis_gain_db(g_max, theta_deg, theta_3db):
+    """Off-axis gain of a ground-station dish. Accepts a scalar or an array of angles. Returns dBi.
+
+    Main lobe: g_max - 12 (theta / theta_3db)^2.
+    Side lobes: ITU-R S.465-6 envelope, 32 - 25 log10(theta) dBi up to 48 deg and -10 dBi beyond.
+    S.465 starts at an angle phi_min that depends on dish size; closer in, its value at phi_min is
+    held, and the larger of the two curves is used, so the pattern has no dip and no jump.
+    S.465-6 covers 2 to 31 GHz; above that this is an extrapolation.
+    """
+    theta = np.abs(np.asarray(theta_deg, dtype=np.float64))
     if theta_3db == 0:
-        return g_max
+        g = np.full_like(theta, g_max)
+        return float(g) if g.ndim == 0 else g
 
-    theta_edge = 2.5 * theta_3db
-
-    if theta_deg < theta_edge:
-        # main lobe
-        tmp = (theta_deg / theta_3db) ** 2
-        g = g_max - 12.0 * tmp
+    d_over_lambda = 70.0 / theta_3db  # theta_3db = 70 lambda / D
+    if d_over_lambda >= 50:
+        phi_min = max(1.0, 100.0 / d_over_lambda)
     else:
-        # side lobe floor
-        g = g_max - 30.0
+        phi_min = max(2.0, 114.0 * d_over_lambda ** -1.09)
 
-    return g
+    main_lobe = g_max - 12.0 * (theta / theta_3db) ** 2
+    phi = np.maximum(theta, phi_min)
+    side_lobes = np.minimum(np.where(phi < 48.0, 32.0 - 25.0 * np.log10(phi), -10.0), g_max)
+    g = np.maximum(main_lobe, side_lobes)
+    return float(g) if g.ndim == 0 else g
 
 
 # 3) interference stuff ------------------------------------------------
@@ -106,16 +115,20 @@ def compute_snr_with_interference_db(c_dbw, n_dbw, i_dbw):
 
 def compute_epfd_dbw_m2_mhz(
         eirp_int_dbw,
+        d_km,
         g_rx_off_axis_db,
-        l_fs_int_db,
+        g_rx_max_db,
         bandwidth_mhz):
-    """Equivalent Power Flux Density (EPFD). Returns dBW/m²/MHz."""
-    if bandwidth_mhz <= 0:
-        return -999.0
+    """Equivalent power flux density (EPFD) of one interferer. Returns dBW/m2/MHz.
 
-    epfd = eirp_int_dbw - l_fs_int_db + g_rx_off_axis_db \
-           - 10.0 * np.log10(bandwidth_mhz)
-    return epfd
+    EPFD = EIRP - 10 log10(4 pi d^2) + (G_off_axis - G_max) - 10 log10(B_MHz), d in metres.
+    The regulatory limits (Radio Regulations, Article 22) are defined for specified reference
+    antennas and bandwidths, so this value is not directly comparable with them.
+    """
+    if bandwidth_mhz <= 0 or d_km <= 0:
+        raise ValueError("bandwidth_mhz and d_km must be positive")
+    spreading_db = 10.0 * np.log10(4.0 * np.pi * (d_km * 1e3) ** 2)
+    return eirp_int_dbw - spreading_db + (g_rx_off_axis_db - g_rx_max_db) - 10.0 * np.log10(bandwidth_mhz)
 
 
 # 5) stats / time-fraction ---------------------------------------------
@@ -133,16 +146,23 @@ def generate_log_normal_interference_samples_dbw(
         mean_dbw,
         std_dev_db,
         num_samples,
-        duty_cycle=1.0):
-    """Log-normal interference samples (Gaussian in dB domain). Returns dBW array."""
+        duty_cycle=1.0,
+        rng=None):
+    """Log-normal interference samples (Gaussian in dB domain). Returns dBW array.
+
+    mean_dbw may be an array with one value per sample. Pass a seeded numpy Generator as rng
+    to get the same samples every time.
+    """
     if num_samples <= 0:
         return np.array([])
+    if rng is None:
+        rng = np.random.default_rng()
 
-    s = np.random.normal(mean_dbw, std_dev_db, int(num_samples))
+    s = rng.normal(mean_dbw, std_dev_db, int(num_samples))
 
     if duty_cycle < 1.0:
         # crude duty-cycle model
-        m = np.random.rand(s.size) < duty_cycle
+        m = rng.random(s.size) < duty_cycle
         s = np.where(m, s, -300.0)
 
     return s
